@@ -5,11 +5,25 @@ Pipeline ML modulaire pour la prédiction du churn (Churn_Modelling.csv).
 
 import os
 
+import tempfile
 import joblib
+import mlflow
+import mlflow.sklearn
 import pandas as pd
 from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, classification_report, confusion_matrix
+from sklearn.metrics import (
+    accuracy_score,
+    classification_report,
+    confusion_matrix,
+    f1_score,
+    precision_score,
+    recall_score,
+)
 from sklearn.model_selection import train_test_split
+
+# Configuration MLflow
+MLFLOW_URI = os.getenv("MLFLOW_TRACKING_URI", "http://127.0.0.1:5000")
+EXPERIMENT_NAME = "churn_prediction"
 
 TARGET = "Exited"
 COLUMNS_TO_DROP = ["RowNumber", "CustomerId", "Surname", "Geography"]
@@ -25,6 +39,12 @@ FEATURES = [
     "IsActiveMember",
     "EstimatedSalary",
 ]
+
+
+def setup_mlflow():
+    """Connecte le code au serveur MLflow."""
+    mlflow.set_tracking_uri(MLFLOW_URI)
+    mlflow.set_experiment(EXPERIMENT_NAME)
 
 
 def prepare_data(csv_path, test_size=0.2, random_state=1):
@@ -48,19 +68,53 @@ def prepare_data(csv_path, test_size=0.2, random_state=1):
 
 
 def train_model(x_train, y_train, random_state=1):
-    """Entraîne un RandomForestClassifier."""
-    model = RandomForestClassifier(random_state=random_state)
-    model.fit(x_train, y_train)
+    """Entraîne un RandomForestClassifier et le suit avec MLflow."""
+    setup_mlflow()
+    with mlflow.start_run(run_name="random_forest") as run:
+        model = RandomForestClassifier(random_state=random_state)
+        model.fit(x_train, y_train)
+
+        mlflow.log_param("n_estimators", model.n_estimators)
+        mlflow.log_param("max_depth", model.max_depth)
+        mlflow.log_param("random_state", random_state)
+        mlflow.log_param("n_train_samples", len(x_train))
+
+        mlflow.sklearn.log_model(
+            sk_model=model,
+            name="random_forest_model",
+            input_example=x_train.head(3),
+            serialization_format="cloudpickle",
+        )
+        # L'identifiant du run est sauvegardé avec le modèle
+        model.mlflow_run_id_ = run.info.run_id
     return model
 
 
 def evaluate_model(model, x_test, y_test):
-    """Affiche accuracy, matrice de confusion et rapport de classification."""
+    """Évalue le modèle et enregistre métriques et rapport dans MLflow."""
     y_pred = model.predict(x_test)
-    print(f"Accuracy : {accuracy_score(y_test, y_pred) * 100:.2f} %")
+    accuracy = accuracy_score(y_test, y_pred)
+    matrix = confusion_matrix(y_test, y_pred)
+    report = classification_report(y_test, y_pred)
+
+    print(f"Accuracy : {accuracy * 100:.2f} %")
     print("Matrice de confusion :")
-    print(confusion_matrix(y_test, y_pred))
-    print(classification_report(y_test, y_pred))
+    print(matrix)
+    print(report)
+
+    setup_mlflow()
+    with mlflow.start_run(run_id=getattr(model, "mlflow_run_id_", None)):
+        mlflow.log_metric("accuracy", accuracy)
+        mlflow.log_metric("precision", precision_score(y_test, y_pred))
+        mlflow.log_metric("recall", recall_score(y_test, y_pred))
+        mlflow.log_metric("f1_score", f1_score(y_test, y_pred))
+
+        # Rapport d'évaluation enregistré comme artefact
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            path = os.path.join(tmp_dir, "evaluation_report.txt")
+            with open(path, "w", encoding="utf-8") as file:
+                file.write(f"Matrice de confusion :\n{matrix}\n\n{report}")
+            mlflow.log_artifact(path)
 
 
 def save_model(model, path="classifier.joblib"):
